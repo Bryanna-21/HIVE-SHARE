@@ -23,6 +23,12 @@
     },
     "plugins": [
       "expo-sqlite"
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "7c684fc3-33f2-446d-97ba-87e4237acaf0"
+      }
+    },
+    "owner": "bryanna-21"
   }
 }
