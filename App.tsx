@@ -26,6 +26,10 @@ import {
   TransferRecord,
   upsertTransfer,
 } from "./src/storage/transferStore";
+import {
+  encryptManifest,
+  uploadEncryptedFileTus,
+} from "./src/transfer/chunkEngine";
 
 type ActiveTab = "send" | "receive";
 
@@ -94,22 +98,26 @@ export default function App() {
       return;
     }
 
-    setBusyMessage("Generating code & registering transfer...");
+    setBusyMessage("Encrypting manifest & registering transfer...");
     try {
       const codeBundle = await generateShareCodeBundle();
       const lookupHash = await computeLookupHash(codeBundle.lookupCode);
       const sizeBytes = selectedFile.size ?? 0;
       const now = Date.now();
+      const id = makeId();
 
-      const encryptedManifest = JSON.stringify({
-        v: 1,
-        name: selectedFile.name,
-        mimeType: selectedFile.mimeType ?? "application/octet-stream",
-        sizeBytes,
-      });
+      const encryptedManifest = encryptManifest(
+        {
+          v: 1,
+          name: selectedFile.name,
+          mimeType: selectedFile.mimeType ?? "application/octet-stream",
+          sizeBytes,
+        },
+        codeBundle.secretKeyHex
+      );
 
       const record: TransferRecord = {
-        id: makeId(),
+        id,
         direction: "send",
         status: "uploading",
         lookupCode: codeBundle.lookupCode,
@@ -131,6 +139,7 @@ export default function App() {
       };
 
       await upsertTransfer(record);
+      setGeneratedCode(codeBundle.fullCode);
 
       try {
         const created = await api.createTransfer({
@@ -148,6 +157,19 @@ export default function App() {
           expiresAtEpochMs: created.expiresAtEpochMs,
           updatedAtEpochMs: Date.now(),
         });
+
+        setBusyMessage("Uploading encrypted chunks...");
+        await uploadEncryptedFileTus({
+          transferId: id,
+          apiBaseUrl: API_BASE_URL,
+          uploadUrl: created.uploadUrl,
+          localFileUri: selectedFile.uri,
+          totalPlainBytes: sizeBytes,
+          secretKeyHex: codeBundle.secretKeyHex,
+          onProgress: () => {
+            void refreshTransfers();
+          },
+        });
       } catch (netErr) {
         await upsertTransfer({
           ...record,
@@ -157,7 +179,6 @@ export default function App() {
         });
       }
 
-      setGeneratedCode(codeBundle.fullCode);
       await refreshTransfers();
     } finally {
       setBusyMessage(null);
