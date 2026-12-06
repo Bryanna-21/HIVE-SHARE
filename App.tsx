@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -15,6 +15,12 @@ import * as DocumentPicker from "expo-document-picker";
 import * as FileSystem from "expo-file-system";
 import { StatusBar } from "expo-status-bar";
 import { computeLookupHash } from "./src/crypto/transferCrypto";
+import {
+  filterSharableItems,
+  loadDeviceSharableItems,
+  SharableCategory,
+  SharableItem,
+} from "./src/discovery/mediaIndexer";
 import {
   deleteTransfer,
   listRecentTransfers,
@@ -38,6 +44,13 @@ type ActiveTab = "send" | "receive";
 
 const MAX_TRANSFER_BYTES = 100 * 1024 * 1024;
 const DEFAULT_MAX_DOWNLOADS = 5;
+const CATEGORIES: { key: SharableCategory; label: string }[] = [
+  { key: "all", label: "All" },
+  { key: "media", label: "Media" },
+  { key: "audio", label: "Audio" },
+  { key: "docs", label: "Docs" },
+  { key: "files", label: "Files" },
+];
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
@@ -58,8 +71,13 @@ export default function App() {
   const [hostPort, setHostPort] = useState("8787");
   const [directUrlInput, setDirectUrlInput] = useState("");
   const [directSecretInput, setDirectSecretInput] = useState("");
-  const [selectedFile, setSelectedFile] =
-    useState<DocumentPicker.DocumentPickerAsset | null>(null);
+
+  const [catalog, setCatalog] = useState<SharableItem[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [category, setCategory] = useState<SharableCategory>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [libraryHint, setLibraryHint] = useState<string | null>(null);
+
   const [generatedCode, setGeneratedCode] = useState<string | null>(null);
   const [codeInput, setCodeInput] = useState("");
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
@@ -70,11 +88,57 @@ export default function App() {
     setTransfers(items);
   }, []);
 
+  const scanSharableLibrary = useCallback(async () => {
+    setBusyMessage("Scanning sharable media & files...");
+    try {
+      const res = await loadDeviceSharableItems(80);
+      setCatalog((prev) => {
+        const pickedOnly = prev.filter((item) => item.id.startsWith("picked_"));
+        const merged = new Map<string, SharableItem>();
+        for (const p of pickedOnly) merged.set(p.id, p);
+        for (const m of res.items) merged.set(m.id, m);
+        return Array.from(merged.values());
+      });
+      if (!res.permissionGranted) {
+        setLibraryHint(
+          "Media permission not granted yet. Use 'Browse Storage File' or grant media access."
+        );
+      } else {
+        setLibraryHint(`Indexed ${res.items.length} media items.`);
+      }
+    } finally {
+      setBusyMessage(null);
+    }
+  }, []);
+
   useEffect(() => {
     void refreshTransfers();
-  }, [refreshTransfers]);
+    void scanSharableLibrary();
+  }, [refreshTransfers, scanSharableLibrary]);
 
-  const handlePickFile = async () => {
+  const visibleItems = useMemo(
+    () => filterSharableItems(catalog, category, searchQuery),
+    [catalog, category, searchQuery]
+  );
+
+  const selectedItems = useMemo(
+    () => catalog.filter((item) => selectedIds.includes(item.id)),
+    [catalog, selectedIds]
+  );
+
+  const totalSelectedBytes = useMemo(
+    () => selectedItems.reduce((acc, item) => acc + item.sizeBytes, 0),
+    [selectedItems]
+  );
+
+  const toggleSelectItem = (id: string) => {
+    setGeneratedCode(null);
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const handlePickExternalFile = async () => {
     const result = await DocumentPicker.getDocumentAsync({
       copyToCacheDirectory: true,
       multiple: false,
@@ -82,33 +146,49 @@ export default function App() {
     if (result.canceled || !result.assets.length) return;
 
     const asset = result.assets[0];
-    const size = asset.size ?? 0;
-    if (size > MAX_TRANSFER_BYTES) {
-      Alert.alert(
-        "File exceeds v1 limit",
-        `Selected file is ${formatBytes(size)}. Current cap is ${formatBytes(MAX_TRANSFER_BYTES)}.`
-      );
-      return;
-    }
+    const pickedItem: SharableItem = {
+      id: `picked_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name: asset.name,
+      uri: asset.uri,
+      sizeBytes: asset.size ?? 0,
+      mimeType: asset.mimeType ?? "application/octet-stream",
+      category: "files",
+      modifiedAtEpochMs: Date.now(),
+    };
 
-    setSelectedFile(asset);
+    setCatalog((prev) => [pickedItem, ...prev]);
+    setSelectedIds((prev) => [...prev, pickedItem.id]);
     setGeneratedCode(null);
   };
 
   const handlePrepareSend = async () => {
-    if (!selectedFile) {
-      Alert.alert("No file selected", "Pick a file first before creating a share invite.");
+    if (selectedItems.length === 0) {
+      Alert.alert("Nothing selected", "Tap one or more items from the list first.");
       return;
     }
 
-    const sizeBytes = selectedFile.size ?? 0;
+    if (totalSelectedBytes > MAX_TRANSFER_BYTES) {
+      Alert.alert(
+        "Selection exceeds v1 limit",
+        `Selected total is ${formatBytes(totalSelectedBytes)}. Current cap is ${formatBytes(MAX_TRANSFER_BYTES)}.`
+      );
+      return;
+    }
+
+    const primaryItem = selectedItems[0];
     const now = Date.now();
     const id = makeId();
     const manifest: TransferManifest = {
       v: 1,
-      name: selectedFile.name,
-      mimeType: selectedFile.mimeType ?? "application/octet-stream",
-      sizeBytes,
+      name:
+        selectedItems.length === 1
+          ? primaryItem.name
+          : `${primaryItem.name} (+${selectedItems.length - 1} more)`,
+      mimeType:
+        selectedItems.length === 1
+          ? primaryItem.mimeType
+          : "application/x-hiveshare-batch",
+      sizeBytes: totalSelectedBytes,
     };
 
     if (mode === "local_lan") {
@@ -126,11 +206,11 @@ export default function App() {
           lookupCode: invite.sessionId,
           lookupHash,
           secretKeyHex: invite.secretKeyHex,
-          localBundleUri: selectedFile.uri,
+          localBundleUri: primaryItem.uri,
           outputUri: null,
           uploadUrl: null,
           localEndpoint: `http://${invite.hostIp}:${invite.port}`,
-          totalBytes: sizeBytes,
+          totalBytes: totalSelectedBytes,
           uploadedBytes: 0,
           downloadedBytes: 0,
           sha256Digest: null,
@@ -169,13 +249,12 @@ export default function App() {
       return;
     }
 
-    // Long-distance without cloud backend: direct reachable peer/host endpoint
     const cleanUrl = directUrlInput.trim();
     const cleanSecret = directSecretInput.trim();
     if (!/^https?:\/\/.+/i.test(cleanUrl) || !/^[0-9a-fA-F]{32,128}$/.test(cleanSecret)) {
       Alert.alert(
         "Direct peer info required",
-        "Enter a reachable direct http(s) file/stream URL and a 32-128 hex secret key (no cloud backend used)."
+        "Enter a reachable direct http(s) endpoint URL and a 32-128 hex secret key."
       );
       return;
     }
@@ -195,11 +274,11 @@ export default function App() {
         lookupCode: sessionId,
         lookupHash,
         secretKeyHex: cleanSecret,
-        localBundleUri: selectedFile.uri,
+        localBundleUri: primaryItem.uri,
         outputUri: null,
         uploadUrl: cleanUrl,
         localEndpoint: cleanUrl,
-        totalBytes: sizeBytes,
+        totalBytes: totalSelectedBytes,
         uploadedBytes: 0,
         downloadedBytes: 0,
         sha256Digest: null,
@@ -298,7 +377,6 @@ export default function App() {
       return;
     }
 
-    // Direct peer/remote URL without cloud backend: <http(s)://url>#<hexSecret>
     const hashIdx = trimmed.lastIndexOf("#");
     const directUrl = hashIdx > 0 ? trimmed.slice(0, hashIdx) : "";
     const directSecret = hashIdx > 0 ? trimmed.slice(hashIdx + 1) : "";
@@ -309,7 +387,7 @@ export default function App() {
     ) {
       Alert.alert(
         "Invalid invite",
-        "Enter local://ip:port/session#<secret> or a direct http(s)://<endpoint>#<hexSecret>."
+        "Enter local://ip:port/session#<secret> or http(s)://url#<hexSecret>."
       );
       return;
     }
@@ -379,7 +457,7 @@ export default function App() {
       <ScrollView contentContainerStyle={styles.container}>
         <Text style={styles.title}>HIVE-SHARE</Text>
         <Text style={styles.subtitle}>
-          Local LAN + Direct peer transfer (no cloud backend) • Max{" "}
+          Xender-style library picker + LAN & direct transfer • Cap{" "}
           {formatBytes(MAX_TRANSFER_BYTES)}
         </Text>
 
@@ -388,7 +466,7 @@ export default function App() {
             style={[styles.tabButton, tab === "send" && styles.tabActive]}
             onPress={() => setTab("send")}
           >
-            <Text style={styles.tabText}>Send</Text>
+            <Text style={styles.tabText}>Send ({selectedItems.length})</Text>
           </Pressable>
           <Pressable
             style={[styles.tabButton, tab === "receive" && styles.tabActive]}
@@ -406,121 +484,182 @@ export default function App() {
         ) : null}
 
         {tab === "send" ? (
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>Send a File</Text>
-
-            <View style={styles.modeRow}>
-              <Pressable
-                style={[
-                  styles.modeChip,
-                  mode === "local_lan" && styles.modeChipActive,
-                ]}
-                onPress={() => {
-                  setMode("local_lan");
-                  setGeneratedCode(null);
-                }}
-              >
-                <Text style={styles.modeText}>Local LAN (No Data)</Text>
-              </Pressable>
-              <Pressable
-                style={[
-                  styles.modeChip,
-                  mode === "long_distance" && styles.modeChipActive,
-                ]}
-                onPress={() => {
-                  setMode("long_distance");
-                  setGeneratedCode(null);
-                }}
-              >
-                <Text style={styles.modeText}>Long-Distance (Direct)</Text>
-              </Pressable>
-            </View>
-
-            {mode === "local_lan" ? (
-              <View style={styles.rowGap}>
-                <TextInput
-                  style={[styles.input, { flex: 2 }]}
-                  value={hostIp}
-                  onChangeText={setHostIp}
-                  placeholder="Host IP (192.168.43.1)"
-                  placeholderTextColor="#64748b"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                />
-                <TextInput
-                  style={[styles.input, { flex: 1 }]}
-                  value={hostPort}
-                  onChangeText={setHostPort}
-                  placeholder="8787"
-                  placeholderTextColor="#64748b"
-                  keyboardType="number-pad"
-                />
-              </View>
-            ) : (
-              <View style={{ gap: 8 }}>
-                <TextInput
-                  style={styles.input}
-                  value={directUrlInput}
-                  onChangeText={setDirectUrlInput}
-                  placeholder="Direct endpoint URL (http://peer-ip:port/blob)"
-                  placeholderTextColor="#64748b"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                />
-                <TextInput
-                  style={styles.input}
-                  value={directSecretInput}
-                  onChangeText={setDirectSecretInput}
-                  placeholder="32-128 hex key (e.g. 64 hex chars)"
-                  placeholderTextColor="#64748b"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                />
-              </View>
-            )}
-
-            <Pressable style={styles.secondaryBtn} onPress={handlePickFile}>
-              <Text style={styles.btnText}>
-                {selectedFile ? "Change Selected File" : "Pick File"}
-              </Text>
-            </Pressable>
-
-            {selectedFile ? (
-              <View style={styles.metaBox}>
-                <Text style={styles.metaText}>Name: {selectedFile.name}</Text>
-                <Text style={styles.metaText}>
-                  Size: {formatBytes(selectedFile.size ?? 0)}
-                </Text>
-              </View>
-            ) : null}
-
-            <Pressable style={styles.primaryBtn} onPress={handlePrepareSend}>
-              <Text style={styles.btnText}>
-                {mode === "local_lan"
-                  ? "Create Local Invite"
-                  : "Prepare Direct Invite"}
-              </Text>
-            </Pressable>
-
-            {generatedCode ? (
-              <View style={styles.codeBox}>
-                <Text style={styles.codeLabel}>
-                  {mode === "local_lan"
-                    ? "Local LAN Invite (same Wi-Fi/Hotspot):"
-                    : "Direct Invite (no cloud backend):"}
-                </Text>
-                <Text selectable style={styles.codeValue}>
-                  {generatedCode}
-                </Text>
-                <Pressable
-                  style={styles.smallBtn}
-                  onPress={() => handleCopyCode(generatedCode)}
-                >
-                  <Text style={styles.btnText}>Copy Invite</Text>
+          <>
+            <View style={styles.card}>
+              <View style={styles.rowBetween}>
+                <Text style={styles.cardTitle}>Sharable Items ({visibleItems.length})</Text>
+                <Pressable onPress={() => void scanSharableLibrary()}>
+                  <Text style={styles.linkText}>Rescan</Text>
                 </Pressable>
               </View>
-            ) : null}
-          </View>
+
+              {libraryHint ? <Text style={styles.muted}>{libraryHint}</Text> : null}
+
+              <TextInput
+                style={styles.input}
+                value={searchQuery}
+                onChangeText={setSearchQuery}
+                placeholder="Search photos, videos, audio, docs, files..."
+                placeholderTextColor="#64748b"
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.catScroll}
+              >
+                {CATEGORIES.map((cat) => (
+                  <Pressable
+                    key={cat.key}
+                    style={[
+                      styles.catChip,
+                      category === cat.key && styles.catChipActive,
+                    ]}
+                    onPress={() => setCategory(cat.key)}
+                  >
+                    <Text style={styles.catText}>{cat.label}</Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
+
+              <Pressable style={styles.secondaryBtn} onPress={handlePickExternalFile}>
+                <Text style={styles.btnText}>+ Browse Storage File</Text>
+              </Pressable>
+
+              {visibleItems.length === 0 ? (
+                <Text style={styles.muted}>
+                  No indexed items in this view. Tap "+ Browse Storage File" to add one.
+                </Text>
+              ) : (
+                visibleItems.slice(0, 25).map((item) => {
+                  const checked = selectedIds.includes(item.id);
+                  return (
+                    <Pressable
+                      key={item.id}
+                      style={[styles.itemRow, checked && styles.itemRowSelected]}
+                      onPress={() => toggleSelectItem(item.id)}
+                    >
+                      <Text style={styles.checkBox}>{checked ? "[✓]" : "[ ]"}</Text>
+                      <View style={{ flex: 1 }}>
+                        <Text numberOfLines={1} style={styles.itemName}>
+                          {item.name}
+                        </Text>
+                        <Text style={styles.metaText}>
+                          {item.category.toUpperCase()} • {formatBytes(item.sizeBytes)}
+                        </Text>
+                      </View>
+                    </Pressable>
+                  );
+                })
+              )}
+            </View>
+
+            <View style={styles.card}>
+              <Text style={styles.cardTitle}>
+                Selection Basket: {selectedItems.length} item(s) •{" "}
+                {formatBytes(totalSelectedBytes)}
+              </Text>
+
+              <View style={styles.modeRow}>
+                <Pressable
+                  style={[
+                    styles.modeChip,
+                    mode === "local_lan" && styles.modeChipActive,
+                  ]}
+                  onPress={() => {
+                    setMode("local_lan");
+                    setGeneratedCode(null);
+                  }}
+                >
+                  <Text style={styles.modeText}>Local LAN (No Data)</Text>
+                </Pressable>
+                <Pressable
+                  style={[
+                    styles.modeChip,
+                    mode === "long_distance" && styles.modeChipActive,
+                  ]}
+                  onPress={() => {
+                    setMode("long_distance");
+                    setGeneratedCode(null);
+                  }}
+                >
+                  <Text style={styles.modeText}>Long-Distance (Direct)</Text>
+                </Pressable>
+              </View>
+
+              {mode === "local_lan" ? (
+                <View style={styles.rowGap}>
+                  <TextInput
+                    style={[styles.input, { flex: 2 }]}
+                    value={hostIp}
+                    onChangeText={setHostIp}
+                    placeholder="Host IP (192.168.43.1)"
+                    placeholderTextColor="#64748b"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                  <TextInput
+                    style={[styles.input, { flex: 1 }]}
+                    value={hostPort}
+                    onChangeText={setHostPort}
+                    placeholder="8787"
+                    placeholderTextColor="#64748b"
+                    keyboardType="number-pad"
+                  />
+                </View>
+              ) : (
+                <View style={{ gap: 8 }}>
+                  <TextInput
+                    style={styles.input}
+                    value={directUrlInput}
+                    onChangeText={setDirectUrlInput}
+                    placeholder="Direct endpoint URL (http://peer-ip:port/blob)"
+                    placeholderTextColor="#64748b"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                  <TextInput
+                    style={styles.input}
+                    value={directSecretInput}
+                    onChangeText={setDirectSecretInput}
+                    placeholder="32-128 hex key (e.g. 64 hex chars)"
+                    placeholderTextColor="#64748b"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                </View>
+              )}
+
+              <Pressable style={styles.primaryBtn} onPress={handlePrepareSend}>
+                <Text style={styles.btnText}>
+                  {mode === "local_lan"
+                    ? "Create Local Invite"
+                    : "Prepare Direct Invite"}
+                </Text>
+              </Pressable>
+
+              {generatedCode ? (
+                <View style={styles.codeBox}>
+                  <Text style={styles.codeLabel}>
+                    {mode === "local_lan"
+                      ? "Local LAN Invite (same Wi-Fi/Hotspot):"
+                      : "Direct Invite:"}
+                  </Text>
+                  <Text selectable style={styles.codeValue}>
+                    {generatedCode}
+                  </Text>
+                  <Pressable
+                    style={styles.smallBtn}
+                    onPress={() => handleCopyCode(generatedCode)}
+                  >
+                    <Text style={styles.btnText}>Copy Invite</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
+          </>
         ) : (
           <View style={styles.card}>
             <Text style={styles.cardTitle}>Receive by Local or Direct Invite</Text>
@@ -608,6 +747,36 @@ const styles = StyleSheet.create({
     backgroundColor: "#0c4a6e",
   },
   modeText: { color: "#e2e8f0", fontSize: 12, fontWeight: "600" },
+  catScroll: { gap: 8, paddingVertical: 2 },
+  catChip: {
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 999,
+    backgroundColor: "#0b1120",
+    borderWidth: 1,
+    borderColor: "#334155",
+  },
+  catChipActive: {
+    backgroundColor: "#0369a1",
+    borderColor: "#38bdf8",
+  },
+  catText: { color: "#f8fafc", fontSize: 12, fontWeight: "600" },
+  itemRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    padding: 10,
+    borderRadius: 8,
+    backgroundColor: "#0b1120",
+    borderWidth: 1,
+    borderColor: "#1e293b",
+  },
+  itemRowSelected: {
+    borderColor: "#38bdf8",
+    backgroundColor: "#0c4a6e",
+  },
+  checkBox: { color: "#38bdf8", fontWeight: "700", fontSize: 13 },
+  itemName: { color: "#f8fafc", fontSize: 13, fontWeight: "600" },
   card: {
     backgroundColor: "#111827",
     borderRadius: 12,
@@ -617,6 +786,12 @@ const styles = StyleSheet.create({
     borderColor: "#1f2937",
   },
   cardTitle: { fontSize: 16, fontWeight: "700", color: "#e2e8f0" },
+  rowBetween: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  linkText: { color: "#38bdf8", fontSize: 13, fontWeight: "600" },
   primaryBtn: {
     backgroundColor: "#0284c7",
     paddingVertical: 11,
