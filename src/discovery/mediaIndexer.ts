@@ -1,5 +1,4 @@
 import * as FileSystem from "expo-file-system";
-import * as MediaLibrary from "expo-media-library";
 
 export type SharableCategory = "all" | "media" | "audio" | "docs" | "files";
 
@@ -13,100 +12,117 @@ export interface SharableItem {
   modifiedAtEpochMs: number;
 }
 
-function classifyMimeAndName(
-  mimeType: string,
-  name: string,
-  mediaType?: MediaLibrary.MediaTypeValue
-): Exclude<SharableCategory, "all"> {
-  const lowerName = name.toLowerCase();
-  const lowerMime = mimeType.toLowerCase();
+function classifyFileName(name: string): {
+  category: Exclude<SharableCategory, "all">;
+  mimeType: string;
+} {
+  const lower = name.toLowerCase();
 
-  if (
-    mediaType === MediaLibrary.MediaType.photo ||
-    mediaType === MediaLibrary.MediaType.video ||
-    lowerMime.startsWith("image/") ||
-    lowerMime.startsWith("video/")
-  ) {
-    return "media";
+  if (/\.(jpg|jpeg|png|gif|webp|heic|mp4|mov|mkv|avi|webm)$/i.test(lower)) {
+    const ext = lower.split(".").pop() ?? "bin";
+    const isVideo = /^(mp4|mov|mkv|avi|webm)$/.test(ext);
+    return {
+      category: "media",
+      mimeType: `${isVideo ? "video" : "image"}/${ext === "jpg" ? "jpeg" : ext}`,
+    };
   }
 
-  if (
-    mediaType === MediaLibrary.MediaType.audio ||
-    lowerMime.startsWith("audio/") ||
-    /\.(mp3|m4a|wav|ogg|flac|aac)$/i.test(lowerName)
-  ) {
-    return "audio";
+  if (/\.(mp3|m4a|wav|ogg|flac|aac|opus)$/i.test(lower)) {
+    const ext = lower.split(".").pop() ?? "mpeg";
+    return {
+      category: "audio",
+      mimeType: `audio/${ext === "mp3" ? "mpeg" : ext}`,
+    };
   }
 
-  if (
-    /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|csv|md|json)$/i.test(lowerName) ||
-    lowerMime.includes("pdf") ||
-    lowerMime.includes("document") ||
-    lowerMime.includes("spreadsheet") ||
-    lowerMime.includes("text/")
-  ) {
-    return "docs";
+  if (/\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|csv|md|json)$/i.test(lower)) {
+    return {
+      category: "docs",
+      mimeType: lower.endsWith(".pdf")
+        ? "application/pdf"
+        : lower.endsWith(".json")
+          ? "application/json"
+          : "text/plain",
+    };
   }
 
-  return "files";
+  return {
+    category: "files",
+    mimeType: "application/octet-stream",
+  };
+}
+
+async function scanDirectory(
+  dirUri: string,
+  depth: number,
+  maxDepth: number,
+  maxItems: number,
+  out: SharableItem[]
+): Promise<void> {
+  if (depth > maxDepth || out.length >= maxItems) return;
+
+  let names: string[] = [];
+  try {
+    names = await FileSystem.readDirectoryAsync(dirUri);
+  } catch {
+    return;
+  }
+
+  const normalizedDir = dirUri.endsWith("/") ? dirUri : `${dirUri}/`;
+
+  for (const name of names) {
+    if (out.length >= maxItems) break;
+    if (name.startsWith("hiveshare_") && name.endsWith(".bin")) continue;
+
+    const childUri = `${normalizedDir}${name}`;
+    try {
+      const info = await FileSystem.getInfoAsync(childUri);
+      if (!info.exists) continue;
+
+      if (info.isDirectory) {
+        await scanDirectory(childUri, depth + 1, maxDepth, maxItems, out);
+        continue;
+      }
+
+      const { category, mimeType } = classifyFileName(name);
+      const sizeBytes =
+        "size" in info && typeof info.size === "number" ? info.size : 0;
+      const modifiedAtEpochMs =
+        "modificationTime" in info && typeof info.modificationTime === "number"
+          ? Math.round(info.modificationTime * 1000)
+          : 0;
+
+      out.push({
+        id: `fs_${encodeURIComponent(childUri)}`,
+        name,
+        uri: childUri,
+        sizeBytes,
+        mimeType,
+        category,
+        modifiedAtEpochMs,
+      });
+    } catch {
+      // Skip unreadable entries
+    }
+  }
 }
 
 export async function loadDeviceSharableItems(maxItems = 80): Promise<{
   items: SharableItem[];
   permissionGranted: boolean;
 }> {
-  const perm = await MediaLibrary.requestPermissionsAsync();
-  if (!perm.granted) {
-    return { items: [], permissionGranted: false };
-  }
-
-  const page = await MediaLibrary.getAssetsAsync({
-    first: maxItems,
-    mediaType: [
-      MediaLibrary.MediaType.photo,
-      MediaLibrary.MediaType.video,
-      MediaLibrary.MediaType.audio,
-    ],
-    sortBy: [MediaLibrary.SortBy.creationTime],
-  });
+  const roots = [
+    FileSystem.documentDirectory,
+    FileSystem.cacheDirectory,
+  ].filter((u): u is string => Boolean(u));
 
   const items: SharableItem[] = [];
-
-  for (const asset of page.assets) {
-    let resolvedUri = asset.uri;
-    let fileSize = 0;
-
-    try {
-      const info = await FileSystem.getInfoAsync(asset.uri);
-      if (info.exists) {
-        resolvedUri = info.uri;
-        if ("size" in info && typeof info.size === "number") {
-          fileSize = info.size;
-        }
-      }
-    } catch {
-      // Keep asset.uri if FileSystem metadata is unavailable
-    }
-
-    const mimeGuess =
-      asset.mediaType === MediaLibrary.MediaType.video
-        ? "video/mp4"
-        : asset.mediaType === MediaLibrary.MediaType.audio
-          ? "audio/mpeg"
-          : "image/jpeg";
-
-    const name = asset.filename || `asset_${asset.id}`;
-    items.push({
-      id: `media_${asset.id}`,
-      name,
-      uri: resolvedUri,
-      sizeBytes: fileSize,
-      mimeType: mimeGuess,
-      category: classifyMimeAndName(mimeGuess, name, asset.mediaType),
-      modifiedAtEpochMs: Math.round((asset.creationTime || 0) * 1000),
-    });
+  for (const root of roots) {
+    if (items.length >= maxItems) break;
+    await scanDirectory(root, 0, 2, maxItems, items);
   }
 
+  items.sort((a, b) => b.modifiedAtEpochMs - a.modifiedAtEpochMs);
   return { items, permissionGranted: true };
 }
 

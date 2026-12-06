@@ -28,6 +28,7 @@ import {
   TransferRecord,
   upsertTransfer,
 } from "./src/storage/transferStore";
+import { buildTransferBatch, serializeBatch } from "./src/transfer/batchManifest";
 import {
   downloadAndDecryptFile,
   encryptManifest,
@@ -89,7 +90,7 @@ export default function App() {
   }, []);
 
   const scanSharableLibrary = useCallback(async () => {
-    setBusyMessage("Scanning sharable media & files...");
+    setBusyMessage("Scanning sharable files...");
     try {
       const res = await loadDeviceSharableItems(80);
       setCatalog((prev) => {
@@ -99,13 +100,9 @@ export default function App() {
         for (const m of res.items) merged.set(m.id, m);
         return Array.from(merged.values());
       });
-      if (!res.permissionGranted) {
-        setLibraryHint(
-          "Media permission not granted yet. Use 'Browse Storage File' or grant media access."
-        );
-      } else {
-        setLibraryHint(`Indexed ${res.items.length} media items.`);
-      }
+      setLibraryHint(
+        `Indexed ${res.items.length} local app files. Use "+ Browse Storage File" for Gallery/Downloads.`
+      );
     } finally {
       setBusyMessage(null);
     }
@@ -167,28 +164,34 @@ export default function App() {
       return;
     }
 
-    if (totalSelectedBytes > MAX_TRANSFER_BYTES) {
+    const batch = buildTransferBatch(selectedItems);
+    if (batch.totalBytes > MAX_TRANSFER_BYTES) {
       Alert.alert(
         "Selection exceeds v1 limit",
-        `Selected total is ${formatBytes(totalSelectedBytes)}. Current cap is ${formatBytes(MAX_TRANSFER_BYTES)}.`
+        `Selected total is ${formatBytes(batch.totalBytes)}. Current cap is ${formatBytes(MAX_TRANSFER_BYTES)}.`
       );
       return;
     }
 
-    const primaryItem = selectedItems[0];
+    const primaryEntry = batch.entries[0];
+    const batchSummaryUri = `${FileSystem.cacheDirectory ?? ""}batch_${Date.now().toString(36)}.json`;
+    if (batch.entries.length > 1 && FileSystem.cacheDirectory) {
+      await FileSystem.writeAsStringAsync(batchSummaryUri, serializeBatch(batch));
+    }
+
     const now = Date.now();
     const id = makeId();
     const manifest: TransferManifest = {
       v: 1,
       name:
-        selectedItems.length === 1
-          ? primaryItem.name
-          : `${primaryItem.name} (+${selectedItems.length - 1} more)`,
+        batch.entries.length === 1
+          ? primaryEntry.name
+          : `${primaryEntry.name} (+${batch.entries.length - 1} more)`,
       mimeType:
-        selectedItems.length === 1
-          ? primaryItem.mimeType
-          : "application/x-hiveshare-batch",
-      sizeBytes: totalSelectedBytes,
+        batch.entries.length === 1
+          ? primaryEntry.mimeType
+          : "application/x-hiveshare-batch+json",
+      sizeBytes: batch.totalBytes,
     };
 
     if (mode === "local_lan") {
@@ -206,11 +209,11 @@ export default function App() {
           lookupCode: invite.sessionId,
           lookupHash,
           secretKeyHex: invite.secretKeyHex,
-          localBundleUri: primaryItem.uri,
+          localBundleUri: batch.entries.length > 1 ? batchSummaryUri : primaryEntry.uri,
           outputUri: null,
           uploadUrl: null,
           localEndpoint: `http://${invite.hostIp}:${invite.port}`,
-          totalBytes: totalSelectedBytes,
+          totalBytes: batch.totalBytes,
           uploadedBytes: 0,
           downloadedBytes: 0,
           sha256Digest: null,
@@ -274,11 +277,11 @@ export default function App() {
         lookupCode: sessionId,
         lookupHash,
         secretKeyHex: cleanSecret,
-        localBundleUri: primaryItem.uri,
+        localBundleUri: batch.entries.length > 1 ? batchSummaryUri : primaryEntry.uri,
         outputUri: null,
         uploadUrl: cleanUrl,
         localEndpoint: cleanUrl,
-        totalBytes: totalSelectedBytes,
+        totalBytes: batch.totalBytes,
         uploadedBytes: 0,
         downloadedBytes: 0,
         sha256Digest: null,
@@ -499,7 +502,7 @@ export default function App() {
                 style={styles.input}
                 value={searchQuery}
                 onChangeText={setSearchQuery}
-                placeholder="Search photos, videos, audio, docs, files..."
+                placeholder="Search media, audio, docs, files..."
                 placeholderTextColor="#64748b"
                 autoCapitalize="none"
                 autoCorrect={false}
