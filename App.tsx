@@ -23,18 +23,26 @@ import { createTransferApiClient } from "./src/net/transferApi";
 import {
   deleteTransfer,
   listRecentTransfers,
+  TransferMode,
   TransferRecord,
   upsertTransfer,
 } from "./src/storage/transferStore";
 import {
   encryptManifest,
+  TransferManifest,
   uploadEncryptedFileTus,
 } from "./src/transfer/chunkEngine";
+import {
+  createLocalSessionInvite,
+  fetchAndReceiveLocalTransfer,
+  parseLocalSessionInvite,
+  publishLocalManifest,
+} from "./src/transfer/localLanTransfer";
 
 type ActiveTab = "send" | "receive";
 
-const MAX_TRANSFER_BYTES = 100 * 1024 * 1024; // 100 MB v1 ceiling
-const DEFAULT_TTL_SECONDS = 86_400; // 24 hours
+const MAX_TRANSFER_BYTES = 100 * 1024 * 1024;
+const DEFAULT_TTL_SECONDS = 86_400;
 const DEFAULT_MAX_DOWNLOADS = 3;
 const API_BASE_URL =
   process.env.EXPO_PUBLIC_API_URL?.trim() || "https://api.hiveshare.local";
@@ -53,6 +61,9 @@ function makeId(): string {
 
 export default function App() {
   const [tab, setTab] = useState<ActiveTab>("send");
+  const [mode, setMode] = useState<TransferMode>("long_distance");
+  const [hostIp, setHostIp] = useState("192.168.43.1");
+  const [hostPort, setHostPort] = useState("8787");
   const [selectedFile, setSelectedFile] =
     useState<DocumentPicker.DocumentPickerAsset | null>(null);
   const [generatedCode, setGeneratedCode] = useState<string | null>(null);
@@ -98,27 +109,84 @@ export default function App() {
       return;
     }
 
+    const sizeBytes = selectedFile.size ?? 0;
+    const now = Date.now();
+    const id = makeId();
+    const manifest: TransferManifest = {
+      v: 1,
+      name: selectedFile.name,
+      mimeType: selectedFile.mimeType ?? "application/octet-stream",
+      sizeBytes,
+    };
+
+    if (mode === "local_lan") {
+      setBusyMessage("Creating local LAN share invite...");
+      try {
+        const portNum = Number.parseInt(hostPort, 10);
+        const invite = createLocalSessionInvite(hostIp, portNum);
+        const lookupHash = await computeLookupHash(invite.sessionId);
+
+        const record: TransferRecord = {
+          id,
+          direction: "send",
+          mode: "local_lan",
+          status: "ready",
+          lookupCode: invite.sessionId,
+          lookupHash,
+          secretKeyHex: invite.secretKeyHex,
+          localBundleUri: selectedFile.uri,
+          outputUri: null,
+          uploadUrl: null,
+          localEndpoint: `http://${invite.hostIp}:${invite.port}`,
+          totalBytes: sizeBytes,
+          uploadedBytes: 0,
+          downloadedBytes: 0,
+          sha256Digest: null,
+          expiresAtEpochMs: now + 3600 * 1000,
+          maxDownloads: 5,
+          downloadCount: 0,
+          lastError: null,
+          createdAtEpochMs: now,
+          updatedAtEpochMs: now,
+        };
+
+        await upsertTransfer(record);
+        setGeneratedCode(invite.inviteCode);
+
+        try {
+          await publishLocalManifest({ invite, manifest });
+        } catch (err) {
+          await upsertTransfer({
+            ...record,
+            status: "paused_offline",
+            lastError:
+              err instanceof Error ? err.message : "Local host unreachable on LAN",
+            updatedAtEpochMs: Date.now(),
+          });
+        }
+
+        await refreshTransfers();
+      } catch (err) {
+        Alert.alert(
+          "Local LAN setup failed",
+          err instanceof Error ? err.message : "Invalid LAN settings"
+        );
+      } finally {
+        setBusyMessage(null);
+      }
+      return;
+    }
+
     setBusyMessage("Encrypting manifest & registering transfer...");
     try {
       const codeBundle = await generateShareCodeBundle();
       const lookupHash = await computeLookupHash(codeBundle.lookupCode);
-      const sizeBytes = selectedFile.size ?? 0;
-      const now = Date.now();
-      const id = makeId();
-
-      const encryptedManifest = encryptManifest(
-        {
-          v: 1,
-          name: selectedFile.name,
-          mimeType: selectedFile.mimeType ?? "application/octet-stream",
-          sizeBytes,
-        },
-        codeBundle.secretKeyHex
-      );
+      const encryptedManifest = encryptManifest(manifest, codeBundle.secretKeyHex);
 
       const record: TransferRecord = {
         id,
         direction: "send",
+        mode: "long_distance",
         status: "uploading",
         lookupCode: codeBundle.lookupCode,
         lookupHash,
@@ -126,6 +194,7 @@ export default function App() {
         localBundleUri: selectedFile.uri,
         outputUri: null,
         uploadUrl: null,
+        localEndpoint: null,
         totalBytes: sizeBytes,
         uploadedBytes: 0,
         downloadedBytes: 0,
@@ -198,31 +267,99 @@ export default function App() {
   };
 
   const handleStartReceive = async () => {
-    const parsed = parseShareCode(codeInput);
-    if (!parsed) {
+    const trimmed = codeInput.trim();
+    const localInvite = parseLocalSessionInvite(trimmed);
+    const parsedRemote = localInvite ? null : parseShareCode(trimmed);
+
+    if (!localInvite && !parsedRemote) {
       Alert.alert(
         "Invalid code format",
-        "Expected format: 123-word-word.<secret>"
+        "Use a long-distance code (123-word-word.<secret>) or local invite (local://ip:port/session#<secret>)."
       );
       return;
     }
 
-    setBusyMessage("Looking up transfer...");
-    try {
-      const lookupHash = await computeLookupHash(parsed.lookupCode);
-      const now = Date.now();
-      const id = makeId();
+    const now = Date.now();
+    const id = makeId();
+
+    if (localInvite) {
+      setBusyMessage("Connecting to local LAN sender...");
+      const lookupHash = await computeLookupHash(localInvite.sessionId);
+      const outputUri = `${FileSystem.documentDirectory ?? ""}hiveshare_${localInvite.sessionId}.bin`;
 
       const draftRecord: TransferRecord = {
         id,
         direction: "receive",
+        mode: "local_lan",
         status: "downloading",
-        lookupCode: parsed.lookupCode,
+        lookupCode: localInvite.sessionId,
         lookupHash,
-        secretKeyHex: parsed.secretKeyHex,
+        secretKeyHex: localInvite.secretKeyHex,
         localBundleUri: null,
-        outputUri: `${FileSystem.documentDirectory ?? ""}hiveshare_${parsed.lookupCode}.bin`,
+        outputUri,
         uploadUrl: null,
+        localEndpoint: `http://${localInvite.hostIp}:${localInvite.port}`,
+        totalBytes: 0,
+        uploadedBytes: 0,
+        downloadedBytes: 0,
+        sha256Digest: null,
+        expiresAtEpochMs: null,
+        maxDownloads: 5,
+        downloadCount: 0,
+        lastError: null,
+        createdAtEpochMs: now,
+        updatedAtEpochMs: now,
+      };
+
+      await upsertTransfer(draftRecord);
+      try {
+        const res = await fetchAndReceiveLocalTransfer({
+          transferId: id,
+          invite: localInvite,
+          outputUri,
+          onProgress: () => {
+            void refreshTransfers();
+          },
+        });
+        await upsertTransfer({
+          ...draftRecord,
+          status: "completed",
+          totalBytes: res.sizeBytes,
+          downloadedBytes: res.sizeBytes,
+          updatedAtEpochMs: Date.now(),
+        });
+      } catch (err) {
+        await upsertTransfer({
+          ...draftRecord,
+          status: "paused_offline",
+          lastError: err instanceof Error ? err.message : "Local transfer failed",
+          updatedAtEpochMs: Date.now(),
+        });
+      } finally {
+        setBusyMessage(null);
+      }
+
+      await refreshTransfers();
+      return;
+    }
+
+    if (!parsedRemote) return;
+    setBusyMessage("Looking up transfer...");
+    try {
+      const lookupHash = await computeLookupHash(parsedRemote.lookupCode);
+
+      const draftRecord: TransferRecord = {
+        id,
+        direction: "receive",
+        mode: "long_distance",
+        status: "downloading",
+        lookupCode: parsedRemote.lookupCode,
+        lookupHash,
+        secretKeyHex: parsedRemote.secretKeyHex,
+        localBundleUri: null,
+        outputUri: `${FileSystem.documentDirectory ?? ""}hiveshare_${parsedRemote.lookupCode}.bin`,
+        uploadUrl: null,
+        localEndpoint: null,
         totalBytes: 0,
         uploadedBytes: 0,
         downloadedBytes: 0,
@@ -273,7 +410,7 @@ export default function App() {
       <ScrollView contentContainerStyle={styles.container}>
         <Text style={styles.title}>HIVE-SHARE</Text>
         <Text style={styles.subtitle}>
-          Code-paired async file transfer • Max {formatBytes(MAX_TRANSFER_BYTES)}
+          Local LAN + Long-distance async transfer • Max {formatBytes(MAX_TRANSFER_BYTES)}
         </Text>
 
         <View style={styles.tabRow}>
@@ -301,6 +438,56 @@ export default function App() {
         {tab === "send" ? (
           <View style={styles.card}>
             <Text style={styles.cardTitle}>Send a File</Text>
+
+            <View style={styles.modeRow}>
+              <Pressable
+                style={[
+                  styles.modeChip,
+                  mode === "long_distance" && styles.modeChipActive,
+                ]}
+                onPress={() => {
+                  setMode("long_distance");
+                  setGeneratedCode(null);
+                }}
+              >
+                <Text style={styles.modeText}>Long-Distance (Code)</Text>
+              </Pressable>
+              <Pressable
+                style={[
+                  styles.modeChip,
+                  mode === "local_lan" && styles.modeChipActive,
+                ]}
+                onPress={() => {
+                  setMode("local_lan");
+                  setGeneratedCode(null);
+                }}
+              >
+                <Text style={styles.modeText}>Local LAN (No Data)</Text>
+              </Pressable>
+            </View>
+
+            {mode === "local_lan" ? (
+              <View style={styles.rowGap}>
+                <TextInput
+                  style={[styles.input, { flex: 2 }]}
+                  value={hostIp}
+                  onChangeText={setHostIp}
+                  placeholder="Host IP (192.168.43.1)"
+                  placeholderTextColor="#64748b"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <TextInput
+                  style={[styles.input, { flex: 1 }]}
+                  value={hostPort}
+                  onChangeText={setHostPort}
+                  placeholder="8787"
+                  placeholderTextColor="#64748b"
+                  keyboardType="number-pad"
+                />
+              </View>
+            ) : null}
+
             <Pressable style={styles.secondaryBtn} onPress={handlePickFile}>
               <Text style={styles.btnText}>
                 {selectedFile ? "Change Selected File" : "Pick File"}
@@ -317,12 +504,20 @@ export default function App() {
             ) : null}
 
             <Pressable style={styles.primaryBtn} onPress={handlePrepareSend}>
-              <Text style={styles.btnText}>Generate Code & Queue</Text>
+              <Text style={styles.btnText}>
+                {mode === "local_lan"
+                  ? "Create Local Invite"
+                  : "Generate Code & Queue"}
+              </Text>
             </Pressable>
 
             {generatedCode ? (
               <View style={styles.codeBox}>
-                <Text style={styles.codeLabel}>Share Code (keep secret part private):</Text>
+                <Text style={styles.codeLabel}>
+                  {mode === "local_lan"
+                    ? "Local LAN Invite (same Wi-Fi/Hotspot):"
+                    : "Share Code (keep secret part private):"}
+                </Text>
                 <Text selectable style={styles.codeValue}>
                   {generatedCode}
                 </Text>
@@ -337,12 +532,12 @@ export default function App() {
           </View>
         ) : (
           <View style={styles.card}>
-            <Text style={styles.cardTitle}>Receive by Code</Text>
+            <Text style={styles.cardTitle}>Receive by Code or Local Invite</Text>
             <TextInput
               style={styles.input}
               value={codeInput}
               onChangeText={setCodeInput}
-              placeholder="123-word-word.<secret>"
+              placeholder="123-word-word.<secret> or local://ip:port/id#<secret>"
               placeholderTextColor="#64748b"
               autoCapitalize="none"
               autoCorrect={false}
@@ -352,7 +547,7 @@ export default function App() {
                 <Text style={styles.btnText}>Paste Clipboard</Text>
               </Pressable>
               <Pressable style={styles.primaryBtn} onPress={handleStartReceive}>
-                <Text style={styles.btnText}>Lookup & Receive</Text>
+                <Text style={styles.btnText}>Connect & Receive</Text>
               </Pressable>
             </View>
           </View>
@@ -367,7 +562,8 @@ export default function App() {
               <View key={item.id} style={styles.txItem}>
                 <View style={styles.txHeader}>
                   <Text style={styles.txCode}>
-                    [{item.direction.toUpperCase()}] {item.lookupCode}
+                    [{item.direction.toUpperCase()} •{" "}
+                    {item.mode === "local_lan" ? "LAN" : "REMOTE"}] {item.lookupCode}
                   </Text>
                   <Text style={styles.txStatus}>{item.status}</Text>
                 </View>
@@ -405,6 +601,22 @@ const styles = StyleSheet.create({
   },
   tabActive: { backgroundColor: "#0284c7" },
   tabText: { color: "#f8fafc", fontWeight: "600" },
+  modeRow: { flexDirection: "row", gap: 8 },
+  modeChip: {
+    flex: 1,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    backgroundColor: "#0b1120",
+    borderWidth: 1,
+    borderColor: "#334155",
+    alignItems: "center",
+  },
+  modeChipActive: {
+    borderColor: "#38bdf8",
+    backgroundColor: "#0c4a6e",
+  },
+  modeText: { color: "#e2e8f0", fontSize: 12, fontWeight: "600" },
   card: {
     backgroundColor: "#111827",
     borderRadius: 12,

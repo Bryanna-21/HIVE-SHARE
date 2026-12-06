@@ -1,6 +1,7 @@
 import * as SQLite from "expo-sqlite";
 
 export type TransferDirection = "send" | "receive";
+export type TransferMode = "long_distance" | "local_lan";
 
 export type TransferStatus =
   | "draft"
@@ -16,6 +17,7 @@ export type TransferStatus =
 export interface TransferRecord {
   id: string;
   direction: TransferDirection;
+  mode: TransferMode;
   status: TransferStatus;
   lookupCode: string;
   lookupHash: string;
@@ -23,6 +25,7 @@ export interface TransferRecord {
   localBundleUri: string | null;
   outputUri: string | null;
   uploadUrl: string | null;
+  localEndpoint: string | null;
   totalBytes: number;
   uploadedBytes: number;
   downloadedBytes: number;
@@ -46,6 +49,7 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
         CREATE TABLE IF NOT EXISTS transfers (
           id TEXT PRIMARY KEY NOT NULL,
           direction TEXT NOT NULL,
+          mode TEXT NOT NULL DEFAULT 'long_distance',
           status TEXT NOT NULL,
           lookup_code TEXT NOT NULL,
           lookup_hash TEXT NOT NULL,
@@ -53,6 +57,7 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
           local_bundle_uri TEXT,
           output_uri TEXT,
           upload_url TEXT,
+          local_endpoint TEXT,
           total_bytes INTEGER NOT NULL DEFAULT 0,
           uploaded_bytes INTEGER NOT NULL DEFAULT 0,
           downloaded_bytes INTEGER NOT NULL DEFAULT 0,
@@ -67,6 +72,21 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
         CREATE INDEX IF NOT EXISTS idx_transfers_status ON transfers(status);
         CREATE INDEX IF NOT EXISTS idx_transfers_updated ON transfers(updated_at_epoch_ms DESC);
       `);
+
+      const tableInfo = await db.getAllAsync<{ name: string }>(
+        `PRAGMA table_info(transfers);`
+      );
+      const colNames = new Set(tableInfo.map((c) => c.name));
+      if (!colNames.has("mode")) {
+        await db.execAsync(
+          `ALTER TABLE transfers ADD COLUMN mode TEXT NOT NULL DEFAULT 'long_distance';`
+        );
+      }
+      if (!colNames.has("local_endpoint")) {
+        await db.execAsync(
+          `ALTER TABLE transfers ADD COLUMN local_endpoint TEXT;`
+        );
+      }
       return db;
     })();
   }
@@ -76,6 +96,7 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
 interface RawTransferRow {
   id: string;
   direction: TransferDirection;
+  mode: TransferMode | null;
   status: TransferStatus;
   lookup_code: string;
   lookup_hash: string;
@@ -83,6 +104,7 @@ interface RawTransferRow {
   local_bundle_uri: string | null;
   output_uri: string | null;
   upload_url: string | null;
+  local_endpoint: string | null;
   total_bytes: number;
   uploaded_bytes: number;
   downloaded_bytes: number;
@@ -99,6 +121,7 @@ function mapRow(row: RawTransferRow): TransferRecord {
   return {
     id: row.id,
     direction: row.direction,
+    mode: row.mode ?? "long_distance",
     status: row.status,
     lookupCode: row.lookup_code,
     lookupHash: row.lookup_hash,
@@ -106,6 +129,7 @@ function mapRow(row: RawTransferRow): TransferRecord {
     localBundleUri: row.local_bundle_uri,
     outputUri: row.output_uri,
     uploadUrl: row.upload_url,
+    localEndpoint: row.local_endpoint,
     totalBytes: row.total_bytes,
     uploadedBytes: row.uploaded_bytes,
     downloadedBytes: row.downloaded_bytes,
@@ -123,12 +147,13 @@ export async function upsertTransfer(record: TransferRecord): Promise<void> {
   const db = await getDb();
   await db.runAsync(
     `INSERT INTO transfers (
-      id, direction, status, lookup_code, lookup_hash, secret_key_hex,
-      local_bundle_uri, output_uri, upload_url, total_bytes, uploaded_bytes,
-      downloaded_bytes, sha256_digest, expires_at_epoch_ms, max_downloads,
-      download_count, last_error, created_at_epoch_ms, updated_at_epoch_ms
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, direction, mode, status, lookup_code, lookup_hash, secret_key_hex,
+      local_bundle_uri, output_uri, upload_url, local_endpoint, total_bytes,
+      uploaded_bytes, downloaded_bytes, sha256_digest, expires_at_epoch_ms,
+      max_downloads, download_count, last_error, created_at_epoch_ms, updated_at_epoch_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
+      mode = excluded.mode,
       status = excluded.status,
       lookup_code = excluded.lookup_code,
       lookup_hash = excluded.lookup_hash,
@@ -136,6 +161,7 @@ export async function upsertTransfer(record: TransferRecord): Promise<void> {
       local_bundle_uri = excluded.local_bundle_uri,
       output_uri = excluded.output_uri,
       upload_url = excluded.upload_url,
+      local_endpoint = excluded.local_endpoint,
       total_bytes = excluded.total_bytes,
       uploaded_bytes = excluded.uploaded_bytes,
       downloaded_bytes = excluded.downloaded_bytes,
@@ -148,6 +174,7 @@ export async function upsertTransfer(record: TransferRecord): Promise<void> {
     [
       record.id,
       record.direction,
+      record.mode,
       record.status,
       record.lookupCode,
       record.lookupHash,
@@ -155,6 +182,7 @@ export async function upsertTransfer(record: TransferRecord): Promise<void> {
       record.localBundleUri,
       record.outputUri,
       record.uploadUrl,
+      record.localEndpoint,
       record.totalBytes,
       record.uploadedBytes,
       record.downloadedBytes,
@@ -176,6 +204,7 @@ export async function updateTransferProgress(
       TransferRecord,
       | "status"
       | "uploadUrl"
+      | "localEndpoint"
       | "localBundleUri"
       | "outputUri"
       | "uploadedBytes"
@@ -199,6 +228,10 @@ export async function updateTransferProgress(
   if (patch.uploadUrl !== undefined) {
     sets.push("upload_url = ?");
     params.push(patch.uploadUrl);
+  }
+  if (patch.localEndpoint !== undefined) {
+    sets.push("local_endpoint = ?");
+    params.push(patch.localEndpoint);
   }
   if (patch.localBundleUri !== undefined) {
     sets.push("local_bundle_uri = ?");
