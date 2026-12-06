@@ -14,12 +14,7 @@ import * as Clipboard from "expo-clipboard";
 import * as DocumentPicker from "expo-document-picker";
 import * as FileSystem from "expo-file-system";
 import { StatusBar } from "expo-status-bar";
-import {
-  computeLookupHash,
-  generateShareCodeBundle,
-  parseShareCode,
-} from "./src/crypto/transferCrypto";
-import { createTransferApiClient } from "./src/net/transferApi";
+import { computeLookupHash } from "./src/crypto/transferCrypto";
 import {
   deleteTransfer,
   listRecentTransfers,
@@ -28,9 +23,9 @@ import {
   upsertTransfer,
 } from "./src/storage/transferStore";
 import {
+  downloadAndDecryptFile,
   encryptManifest,
   TransferManifest,
-  uploadEncryptedFileTus,
 } from "./src/transfer/chunkEngine";
 import {
   createLocalSessionInvite,
@@ -42,10 +37,7 @@ import {
 type ActiveTab = "send" | "receive";
 
 const MAX_TRANSFER_BYTES = 100 * 1024 * 1024;
-const DEFAULT_TTL_SECONDS = 86_400;
-const DEFAULT_MAX_DOWNLOADS = 3;
-const API_BASE_URL =
-  process.env.EXPO_PUBLIC_API_URL?.trim() || "https://api.hiveshare.local";
+const DEFAULT_MAX_DOWNLOADS = 5;
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
@@ -61,17 +53,17 @@ function makeId(): string {
 
 export default function App() {
   const [tab, setTab] = useState<ActiveTab>("send");
-  const [mode, setMode] = useState<TransferMode>("long_distance");
+  const [mode, setMode] = useState<TransferMode>("local_lan");
   const [hostIp, setHostIp] = useState("192.168.43.1");
   const [hostPort, setHostPort] = useState("8787");
+  const [directUrlInput, setDirectUrlInput] = useState("");
+  const [directSecretInput, setDirectSecretInput] = useState("");
   const [selectedFile, setSelectedFile] =
     useState<DocumentPicker.DocumentPickerAsset | null>(null);
   const [generatedCode, setGeneratedCode] = useState<string | null>(null);
   const [codeInput, setCodeInput] = useState("");
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<TransferRecord[]>([]);
-
-  const api = createTransferApiClient(API_BASE_URL);
 
   const refreshTransfers = useCallback(async () => {
     const items = await listRecentTransfers(20);
@@ -105,7 +97,7 @@ export default function App() {
 
   const handlePrepareSend = async () => {
     if (!selectedFile) {
-      Alert.alert("No file selected", "Pick a file first before generating a share code.");
+      Alert.alert("No file selected", "Pick a file first before creating a share invite.");
       return;
     }
 
@@ -143,7 +135,7 @@ export default function App() {
           downloadedBytes: 0,
           sha256Digest: null,
           expiresAtEpochMs: now + 3600 * 1000,
-          maxDownloads: 5,
+          maxDownloads: DEFAULT_MAX_DOWNLOADS,
           downloadCount: 0,
           lastError: null,
           createdAtEpochMs: now,
@@ -177,29 +169,41 @@ export default function App() {
       return;
     }
 
-    setBusyMessage("Encrypting manifest & registering transfer...");
+    // Long-distance without cloud backend: direct reachable peer/host endpoint
+    const cleanUrl = directUrlInput.trim();
+    const cleanSecret = directSecretInput.trim();
+    if (!/^https?:\/\/.+/i.test(cleanUrl) || !/^[0-9a-fA-F]{32,128}$/.test(cleanSecret)) {
+      Alert.alert(
+        "Direct peer info required",
+        "Enter a reachable direct http(s) file/stream URL and a 32-128 hex secret key (no cloud backend used)."
+      );
+      return;
+    }
+
+    setBusyMessage("Encrypting manifest for direct transfer...");
     try {
-      const codeBundle = await generateShareCodeBundle();
-      const lookupHash = await computeLookupHash(codeBundle.lookupCode);
-      const encryptedManifest = encryptManifest(manifest, codeBundle.secretKeyHex);
+      const sessionId = `peer_${Date.now().toString(36)}`;
+      const lookupHash = await computeLookupHash(sessionId);
+      const _encryptedManifest = encryptManifest(manifest, cleanSecret);
+      void _encryptedManifest;
 
       const record: TransferRecord = {
         id,
         direction: "send",
         mode: "long_distance",
-        status: "uploading",
-        lookupCode: codeBundle.lookupCode,
+        status: "ready",
+        lookupCode: sessionId,
         lookupHash,
-        secretKeyHex: codeBundle.secretKeyHex,
+        secretKeyHex: cleanSecret,
         localBundleUri: selectedFile.uri,
         outputUri: null,
-        uploadUrl: null,
-        localEndpoint: null,
+        uploadUrl: cleanUrl,
+        localEndpoint: cleanUrl,
         totalBytes: sizeBytes,
         uploadedBytes: 0,
         downloadedBytes: 0,
         sha256Digest: null,
-        expiresAtEpochMs: now + DEFAULT_TTL_SECONDS * 1000,
+        expiresAtEpochMs: now + 86_400 * 1000,
         maxDownloads: DEFAULT_MAX_DOWNLOADS,
         downloadCount: 0,
         lastError: null,
@@ -208,46 +212,7 @@ export default function App() {
       };
 
       await upsertTransfer(record);
-      setGeneratedCode(codeBundle.fullCode);
-
-      try {
-        const created = await api.createTransfer({
-          lookupHash,
-          sizeBytes,
-          ttlSeconds: DEFAULT_TTL_SECONDS,
-          maxDownloads: DEFAULT_MAX_DOWNLOADS,
-          encryptedManifest,
-          sha256Digest: "pending-chunk-pipeline",
-        });
-
-        await upsertTransfer({
-          ...record,
-          uploadUrl: created.uploadUrl,
-          expiresAtEpochMs: created.expiresAtEpochMs,
-          updatedAtEpochMs: Date.now(),
-        });
-
-        setBusyMessage("Uploading encrypted chunks...");
-        await uploadEncryptedFileTus({
-          transferId: id,
-          apiBaseUrl: API_BASE_URL,
-          uploadUrl: created.uploadUrl,
-          localFileUri: selectedFile.uri,
-          totalPlainBytes: sizeBytes,
-          secretKeyHex: codeBundle.secretKeyHex,
-          onProgress: () => {
-            void refreshTransfers();
-          },
-        });
-      } catch (netErr) {
-        await upsertTransfer({
-          ...record,
-          status: "paused_offline",
-          lastError: netErr instanceof Error ? netErr.message : "Network error",
-          updatedAtEpochMs: Date.now(),
-        });
-      }
-
+      setGeneratedCode(`${cleanUrl}#${cleanSecret}`);
       await refreshTransfers();
     } finally {
       setBusyMessage(null);
@@ -256,7 +221,7 @@ export default function App() {
 
   const handleCopyCode = async (value: string) => {
     await Clipboard.setStringAsync(value);
-    Alert.alert("Copied", "Share code copied to clipboard.");
+    Alert.alert("Copied", "Share invite copied to clipboard.");
   };
 
   const handlePasteFromClipboard = async () => {
@@ -269,16 +234,6 @@ export default function App() {
   const handleStartReceive = async () => {
     const trimmed = codeInput.trim();
     const localInvite = parseLocalSessionInvite(trimmed);
-    const parsedRemote = localInvite ? null : parseShareCode(trimmed);
-
-    if (!localInvite && !parsedRemote) {
-      Alert.alert(
-        "Invalid code format",
-        "Use a long-distance code (123-word-word.<secret>) or local invite (local://ip:port/session#<secret>)."
-      );
-      return;
-    }
-
     const now = Date.now();
     const id = makeId();
 
@@ -304,7 +259,7 @@ export default function App() {
         downloadedBytes: 0,
         sha256Digest: null,
         expiresAtEpochMs: null,
-        maxDownloads: 5,
+        maxDownloads: DEFAULT_MAX_DOWNLOADS,
         downloadCount: 0,
         lastError: null,
         createdAtEpochMs: now,
@@ -343,56 +298,70 @@ export default function App() {
       return;
     }
 
-    if (!parsedRemote) return;
-    setBusyMessage("Looking up transfer...");
+    // Direct peer/remote URL without cloud backend: <http(s)://url>#<hexSecret>
+    const hashIdx = trimmed.lastIndexOf("#");
+    const directUrl = hashIdx > 0 ? trimmed.slice(0, hashIdx) : "";
+    const directSecret = hashIdx > 0 ? trimmed.slice(hashIdx + 1) : "";
+
+    if (
+      !/^https?:\/\/.+/i.test(directUrl) ||
+      !/^[0-9a-fA-F]{32,128}$/.test(directSecret)
+    ) {
+      Alert.alert(
+        "Invalid invite",
+        "Enter local://ip:port/session#<secret> or a direct http(s)://<endpoint>#<hexSecret>."
+      );
+      return;
+    }
+
+    setBusyMessage("Downloading & decrypting direct transfer...");
+    const codeLabel = `peer_${now.toString(36)}`;
+    const lookupHash = await computeLookupHash(codeLabel);
+    const outputUri = `${FileSystem.documentDirectory ?? ""}hiveshare_${codeLabel}.bin`;
+
+    const draftRecord: TransferRecord = {
+      id,
+      direction: "receive",
+      mode: "long_distance",
+      status: "downloading",
+      lookupCode: codeLabel,
+      lookupHash,
+      secretKeyHex: directSecret,
+      localBundleUri: null,
+      outputUri,
+      uploadUrl: directUrl,
+      localEndpoint: directUrl,
+      totalBytes: 0,
+      uploadedBytes: 0,
+      downloadedBytes: 0,
+      sha256Digest: null,
+      expiresAtEpochMs: null,
+      maxDownloads: DEFAULT_MAX_DOWNLOADS,
+      downloadCount: 0,
+      lastError: null,
+      createdAtEpochMs: now,
+      updatedAtEpochMs: now,
+    };
+
+    await upsertTransfer(draftRecord);
     try {
-      const lookupHash = await computeLookupHash(parsedRemote.lookupCode);
-
-      const draftRecord: TransferRecord = {
-        id,
-        direction: "receive",
-        mode: "long_distance",
-        status: "downloading",
-        lookupCode: parsedRemote.lookupCode,
-        lookupHash,
-        secretKeyHex: parsedRemote.secretKeyHex,
-        localBundleUri: null,
-        outputUri: `${FileSystem.documentDirectory ?? ""}hiveshare_${parsedRemote.lookupCode}.bin`,
-        uploadUrl: null,
-        localEndpoint: null,
-        totalBytes: 0,
-        uploadedBytes: 0,
-        downloadedBytes: 0,
-        sha256Digest: null,
-        expiresAtEpochMs: null,
-        maxDownloads: DEFAULT_MAX_DOWNLOADS,
-        downloadCount: 0,
-        lastError: null,
-        createdAtEpochMs: now,
-        updatedAtEpochMs: now,
-      };
-
-      await upsertTransfer(draftRecord);
-
-      try {
-        const meta = await api.lookupTransfer(lookupHash);
-        await upsertTransfer({
-          ...draftRecord,
-          totalBytes: meta.sizeBytes,
-          sha256Digest: meta.sha256Digest,
-          expiresAtEpochMs: meta.expiresAtEpochMs,
-          status: "downloading",
-          updatedAtEpochMs: Date.now(),
-        });
-      } catch (err) {
-        await upsertTransfer({
-          ...draftRecord,
-          status: "paused_offline",
-          lastError: err instanceof Error ? err.message : "Lookup failed",
-          updatedAtEpochMs: Date.now(),
-        });
-      }
-
+      await downloadAndDecryptFile({
+        transferId: id,
+        downloadUrl: directUrl,
+        outputUri,
+        secretKeyHex: directSecret,
+        onProgress: () => {
+          void refreshTransfers();
+        },
+      });
+      await refreshTransfers();
+    } catch (err) {
+      await upsertTransfer({
+        ...draftRecord,
+        status: "paused_offline",
+        lastError: err instanceof Error ? err.message : "Direct transfer failed",
+        updatedAtEpochMs: Date.now(),
+      });
       await refreshTransfers();
     } finally {
       setBusyMessage(null);
@@ -410,7 +379,8 @@ export default function App() {
       <ScrollView contentContainerStyle={styles.container}>
         <Text style={styles.title}>HIVE-SHARE</Text>
         <Text style={styles.subtitle}>
-          Local LAN + Long-distance async transfer • Max {formatBytes(MAX_TRANSFER_BYTES)}
+          Local LAN + Direct peer transfer (no cloud backend) • Max{" "}
+          {formatBytes(MAX_TRANSFER_BYTES)}
         </Text>
 
         <View style={styles.tabRow}>
@@ -443,18 +413,6 @@ export default function App() {
               <Pressable
                 style={[
                   styles.modeChip,
-                  mode === "long_distance" && styles.modeChipActive,
-                ]}
-                onPress={() => {
-                  setMode("long_distance");
-                  setGeneratedCode(null);
-                }}
-              >
-                <Text style={styles.modeText}>Long-Distance (Code)</Text>
-              </Pressable>
-              <Pressable
-                style={[
-                  styles.modeChip,
                   mode === "local_lan" && styles.modeChipActive,
                 ]}
                 onPress={() => {
@@ -463,6 +421,18 @@ export default function App() {
                 }}
               >
                 <Text style={styles.modeText}>Local LAN (No Data)</Text>
+              </Pressable>
+              <Pressable
+                style={[
+                  styles.modeChip,
+                  mode === "long_distance" && styles.modeChipActive,
+                ]}
+                onPress={() => {
+                  setMode("long_distance");
+                  setGeneratedCode(null);
+                }}
+              >
+                <Text style={styles.modeText}>Long-Distance (Direct)</Text>
               </Pressable>
             </View>
 
@@ -486,7 +456,28 @@ export default function App() {
                   keyboardType="number-pad"
                 />
               </View>
-            ) : null}
+            ) : (
+              <View style={{ gap: 8 }}>
+                <TextInput
+                  style={styles.input}
+                  value={directUrlInput}
+                  onChangeText={setDirectUrlInput}
+                  placeholder="Direct endpoint URL (http://peer-ip:port/blob)"
+                  placeholderTextColor="#64748b"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <TextInput
+                  style={styles.input}
+                  value={directSecretInput}
+                  onChangeText={setDirectSecretInput}
+                  placeholder="32-128 hex key (e.g. 64 hex chars)"
+                  placeholderTextColor="#64748b"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+              </View>
+            )}
 
             <Pressable style={styles.secondaryBtn} onPress={handlePickFile}>
               <Text style={styles.btnText}>
@@ -507,7 +498,7 @@ export default function App() {
               <Text style={styles.btnText}>
                 {mode === "local_lan"
                   ? "Create Local Invite"
-                  : "Generate Code & Queue"}
+                  : "Prepare Direct Invite"}
               </Text>
             </Pressable>
 
@@ -516,7 +507,7 @@ export default function App() {
                 <Text style={styles.codeLabel}>
                   {mode === "local_lan"
                     ? "Local LAN Invite (same Wi-Fi/Hotspot):"
-                    : "Share Code (keep secret part private):"}
+                    : "Direct Invite (no cloud backend):"}
                 </Text>
                 <Text selectable style={styles.codeValue}>
                   {generatedCode}
@@ -525,19 +516,19 @@ export default function App() {
                   style={styles.smallBtn}
                   onPress={() => handleCopyCode(generatedCode)}
                 >
-                  <Text style={styles.btnText}>Copy Code</Text>
+                  <Text style={styles.btnText}>Copy Invite</Text>
                 </Pressable>
               </View>
             ) : null}
           </View>
         ) : (
           <View style={styles.card}>
-            <Text style={styles.cardTitle}>Receive by Code or Local Invite</Text>
+            <Text style={styles.cardTitle}>Receive by Local or Direct Invite</Text>
             <TextInput
               style={styles.input}
               value={codeInput}
               onChangeText={setCodeInput}
-              placeholder="123-word-word.<secret> or local://ip:port/id#<secret>"
+              placeholder="local://ip:port/id#<secret> or http(s)://url#<secret>"
               placeholderTextColor="#64748b"
               autoCapitalize="none"
               autoCorrect={false}
@@ -563,7 +554,7 @@ export default function App() {
                 <View style={styles.txHeader}>
                   <Text style={styles.txCode}>
                     [{item.direction.toUpperCase()} •{" "}
-                    {item.mode === "local_lan" ? "LAN" : "REMOTE"}] {item.lookupCode}
+                    {item.mode === "local_lan" ? "LAN" : "DIRECT"}] {item.lookupCode}
                   </Text>
                   <Text style={styles.txStatus}>{item.status}</Text>
                 </View>
