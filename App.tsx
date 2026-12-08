@@ -41,7 +41,8 @@ import {
   publishLocalManifest,
 } from "./src/transfer/localLanTransfer";
 
-type ActiveTab = "send" | "receive";
+type ActiveTab = "send" | "receive" | "queue";
+type SendStep = "select" | "configure";
 
 const MAX_TRANSFER_BYTES = 100 * 1024 * 1024;
 const DEFAULT_MAX_DOWNLOADS = 5;
@@ -67,6 +68,7 @@ function makeId(): string {
 
 export default function App() {
   const [tab, setTab] = useState<ActiveTab>("send");
+  const [sendStep, setSendStep] = useState<SendStep>("select");
   const [mode, setMode] = useState<TransferMode>("local_lan");
   const [hostIp, setHostIp] = useState("192.168.43.1");
   const [hostPort, setHostPort] = useState("8787");
@@ -85,7 +87,7 @@ export default function App() {
   const [transfers, setTransfers] = useState<TransferRecord[]>([]);
 
   const refreshTransfers = useCallback(async () => {
-    const items = await listRecentTransfers(20);
+    const items = await listRecentTransfers(25);
     setTransfers(items);
   }, []);
 
@@ -101,7 +103,7 @@ export default function App() {
         return Array.from(merged.values());
       });
       setLibraryHint(
-        `Indexed ${res.items.length} local app files. Use "+ Browse Storage File" for Gallery/Downloads.`
+        `${res.items.length} local items indexed • Tap "+ File" for Gallery or Downloads`
       );
     } finally {
       setBusyMessage(null);
@@ -160,7 +162,7 @@ export default function App() {
 
   const handlePrepareSend = async () => {
     if (selectedItems.length === 0) {
-      Alert.alert("Nothing selected", "Tap one or more items from the list first.");
+      Alert.alert("Nothing selected", "Select at least one item first.");
       return;
     }
 
@@ -195,7 +197,7 @@ export default function App() {
     };
 
     if (mode === "local_lan") {
-      setBusyMessage("Creating local LAN share invite...");
+      setBusyMessage("Creating local LAN invite...");
       try {
         const portNum = Number.parseInt(hostPort, 10);
         const invite = createLocalSessionInvite(hostIp, portNum);
@@ -303,7 +305,7 @@ export default function App() {
 
   const handleCopyCode = async (value: string) => {
     await Clipboard.setStringAsync(value);
-    Alert.alert("Copied", "Share invite copied to clipboard.");
+    Alert.alert("Copied", "Invite copied to clipboard.");
   };
 
   const handlePasteFromClipboard = async () => {
@@ -377,6 +379,7 @@ export default function App() {
       }
 
       await refreshTransfers();
+      setTab("queue");
       return;
     }
 
@@ -447,6 +450,7 @@ export default function App() {
     } finally {
       setBusyMessage(null);
     }
+    setTab("queue");
   };
 
   const handleRemoveTransfer = async (id: string) => {
@@ -457,403 +461,558 @@ export default function App() {
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="light" />
-      <ScrollView contentContainerStyle={styles.container}>
-        <Text style={styles.title}>HIVE-SHARE</Text>
-        <Text style={styles.subtitle}>
-          Xender-style library picker + LAN & direct transfer • Cap{" "}
-          {formatBytes(MAX_TRANSFER_BYTES)}
-        </Text>
 
-        <View style={styles.tabRow}>
-          <Pressable
-            style={[styles.tabButton, tab === "send" && styles.tabActive]}
-            onPress={() => setTab("send")}
-          >
-            <Text style={styles.tabText}>Send ({selectedItems.length})</Text>
-          </Pressable>
-          <Pressable
-            style={[styles.tabButton, tab === "receive" && styles.tabActive]}
-            onPress={() => setTab("receive")}
-          >
-            <Text style={styles.tabText}>Receive</Text>
-          </Pressable>
+      <View style={styles.header}>
+        <View>
+          <Text style={styles.title}>HIVE-SHARE</Text>
+          <Text style={styles.subtitle}>
+            Local LAN (0 MB data) • Direct Peer • {formatBytes(MAX_TRANSFER_BYTES)} cap
+          </Text>
         </View>
+        <View style={styles.badgePill}>
+          <Text style={styles.badgeText}>
+            {mode === "local_lan" ? "LAN READY" : "DIRECT"}
+          </Text>
+        </View>
+      </View>
 
-        {busyMessage ? (
-          <View style={styles.busyBox}>
-            <ActivityIndicator color="#38bdf8" />
-            <Text style={styles.busyText}>{busyMessage}</Text>
+      {busyMessage ? (
+        <View style={styles.busyBanner}>
+          <ActivityIndicator size="small" color="#38bdf8" />
+          <Text style={styles.busyText}>{busyMessage}</Text>
+        </View>
+      ) : null}
+
+      <ScrollView contentContainerStyle={styles.body}>
+        {tab === "send" && sendStep === "select" ? (
+          <View style={styles.card}>
+            <View style={styles.rowBetween}>
+              <Text style={styles.cardTitle}>Sharable Files ({visibleItems.length})</Text>
+              <View style={styles.rowGap}>
+                <Pressable style={styles.miniBtn} onPress={() => void scanSharableLibrary()}>
+                  <Text style={styles.miniBtnText}>Rescan</Text>
+                </Pressable>
+                <Pressable style={styles.miniBtnAccent} onPress={handlePickExternalFile}>
+                  <Text style={styles.miniBtnText}>+ File</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            {libraryHint ? <Text style={styles.muted}>{libraryHint}</Text> : null}
+
+            <TextInput
+              style={styles.input}
+              value={searchQuery}
+              onChangeText={setSearchQuery}
+              placeholder="Search by file name or type..."
+              placeholderTextColor="#64748b"
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.catScroll}
+            >
+              {CATEGORIES.map((cat) => (
+                <Pressable
+                  key={cat.key}
+                  style={[
+                    styles.catChip,
+                    category === cat.key && styles.catChipActive,
+                  ]}
+                  onPress={() => setCategory(cat.key)}
+                >
+                  <Text style={styles.catText}>{cat.label}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+
+            {visibleItems.length === 0 ? (
+              <View style={styles.emptyBox}>
+                <Text style={styles.muted}>No matching files in this category.</Text>
+                <Pressable style={styles.secondaryBtn} onPress={handlePickExternalFile}>
+                  <Text style={styles.btnText}>Pick from Device Storage</Text>
+                </Pressable>
+              </View>
+            ) : (
+              visibleItems.slice(0, 30).map((item) => {
+                const checked = selectedIds.includes(item.id);
+                return (
+                  <Pressable
+                    key={item.id}
+                    style={[styles.itemRow, checked && styles.itemRowSelected]}
+                    onPress={() => toggleSelectItem(item.id)}
+                  >
+                    <View style={[styles.checkCircle, checked && styles.checkCircleActive]}>
+                      <Text style={styles.checkMark}>{checked ? "✓" : ""}</Text>
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text numberOfLines={1} style={styles.itemName}>
+                        {item.name}
+                      </Text>
+                      <Text style={styles.metaText}>
+                        {item.category.toUpperCase()} • {formatBytes(item.sizeBytes)}
+                      </Text>
+                    </View>
+                  </Pressable>
+                );
+              })
+            )}
           </View>
         ) : null}
 
-        {tab === "send" ? (
-          <>
-            <View style={styles.card}>
-              <View style={styles.rowBetween}>
-                <Text style={styles.cardTitle}>Sharable Items ({visibleItems.length})</Text>
-                <Pressable onPress={() => void scanSharableLibrary()}>
-                  <Text style={styles.linkText}>Rescan</Text>
-                </Pressable>
-              </View>
-
-              {libraryHint ? <Text style={styles.muted}>{libraryHint}</Text> : null}
-
-              <TextInput
-                style={styles.input}
-                value={searchQuery}
-                onChangeText={setSearchQuery}
-                placeholder="Search media, audio, docs, files..."
-                placeholderTextColor="#64748b"
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.catScroll}
-              >
-                {CATEGORIES.map((cat) => (
-                  <Pressable
-                    key={cat.key}
-                    style={[
-                      styles.catChip,
-                      category === cat.key && styles.catChipActive,
-                    ]}
-                    onPress={() => setCategory(cat.key)}
-                  >
-                    <Text style={styles.catText}>{cat.label}</Text>
-                  </Pressable>
-                ))}
-              </ScrollView>
-
-              <Pressable style={styles.secondaryBtn} onPress={handlePickExternalFile}>
-                <Text style={styles.btnText}>+ Browse Storage File</Text>
-              </Pressable>
-
-              {visibleItems.length === 0 ? (
-                <Text style={styles.muted}>
-                  No indexed items in this view. Tap "+ Browse Storage File" to add one.
-                </Text>
-              ) : (
-                visibleItems.slice(0, 25).map((item) => {
-                  const checked = selectedIds.includes(item.id);
-                  return (
-                    <Pressable
-                      key={item.id}
-                      style={[styles.itemRow, checked && styles.itemRowSelected]}
-                      onPress={() => toggleSelectItem(item.id)}
-                    >
-                      <Text style={styles.checkBox}>{checked ? "[✓]" : "[ ]"}</Text>
-                      <View style={{ flex: 1 }}>
-                        <Text numberOfLines={1} style={styles.itemName}>
-                          {item.name}
-                        </Text>
-                        <Text style={styles.metaText}>
-                          {item.category.toUpperCase()} • {formatBytes(item.sizeBytes)}
-                        </Text>
-                      </View>
-                    </Pressable>
-                  );
-                })
-              )}
-            </View>
-
-            <View style={styles.card}>
-              <Text style={styles.cardTitle}>
-                Selection Basket: {selectedItems.length} item(s) •{" "}
-                {formatBytes(totalSelectedBytes)}
-              </Text>
-
-              <View style={styles.modeRow}>
-                <Pressable
-                  style={[
-                    styles.modeChip,
-                    mode === "local_lan" && styles.modeChipActive,
-                  ]}
-                  onPress={() => {
-                    setMode("local_lan");
-                    setGeneratedCode(null);
-                  }}
-                >
-                  <Text style={styles.modeText}>Local LAN (No Data)</Text>
-                </Pressable>
-                <Pressable
-                  style={[
-                    styles.modeChip,
-                    mode === "long_distance" && styles.modeChipActive,
-                  ]}
-                  onPress={() => {
-                    setMode("long_distance");
-                    setGeneratedCode(null);
-                  }}
-                >
-                  <Text style={styles.modeText}>Long-Distance (Direct)</Text>
-                </Pressable>
-              </View>
-
-              {mode === "local_lan" ? (
-                <View style={styles.rowGap}>
-                  <TextInput
-                    style={[styles.input, { flex: 2 }]}
-                    value={hostIp}
-                    onChangeText={setHostIp}
-                    placeholder="Host IP (192.168.43.1)"
-                    placeholderTextColor="#64748b"
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                  />
-                  <TextInput
-                    style={[styles.input, { flex: 1 }]}
-                    value={hostPort}
-                    onChangeText={setHostPort}
-                    placeholder="8787"
-                    placeholderTextColor="#64748b"
-                    keyboardType="number-pad"
-                  />
-                </View>
-              ) : (
-                <View style={{ gap: 8 }}>
-                  <TextInput
-                    style={styles.input}
-                    value={directUrlInput}
-                    onChangeText={setDirectUrlInput}
-                    placeholder="Direct endpoint URL (http://peer-ip:port/blob)"
-                    placeholderTextColor="#64748b"
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                  />
-                  <TextInput
-                    style={styles.input}
-                    value={directSecretInput}
-                    onChangeText={setDirectSecretInput}
-                    placeholder="32-128 hex key (e.g. 64 hex chars)"
-                    placeholderTextColor="#64748b"
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                  />
-                </View>
-              )}
-
-              <Pressable style={styles.primaryBtn} onPress={handlePrepareSend}>
-                <Text style={styles.btnText}>
-                  {mode === "local_lan"
-                    ? "Create Local Invite"
-                    : "Prepare Direct Invite"}
-                </Text>
-              </Pressable>
-
-              {generatedCode ? (
-                <View style={styles.codeBox}>
-                  <Text style={styles.codeLabel}>
-                    {mode === "local_lan"
-                      ? "Local LAN Invite (same Wi-Fi/Hotspot):"
-                      : "Direct Invite:"}
-                  </Text>
-                  <Text selectable style={styles.codeValue}>
-                    {generatedCode}
-                  </Text>
-                  <Pressable
-                    style={styles.smallBtn}
-                    onPress={() => handleCopyCode(generatedCode)}
-                  >
-                    <Text style={styles.btnText}>Copy Invite</Text>
-                  </Pressable>
-                </View>
-              ) : null}
-            </View>
-          </>
-        ) : (
+        {tab === "send" && sendStep === "configure" ? (
           <View style={styles.card}>
-            <Text style={styles.cardTitle}>Receive by Local or Direct Invite</Text>
+            <View style={styles.rowBetween}>
+              <Text style={styles.cardTitle}>
+                Send Basket ({selectedItems.length} • {formatBytes(totalSelectedBytes)})
+              </Text>
+              <Pressable onPress={() => setSendStep("select")}>
+                <Text style={styles.linkText}>← Edit Files</Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.basketSummary}>
+              {selectedItems.map((it) => (
+                <Text key={it.id} numberOfLines={1} style={styles.metaText}>
+                  • {it.name} ({formatBytes(it.sizeBytes)})
+                </Text>
+              ))}
+            </View>
+
+            <Text style={styles.fieldLabel}>Transport Mode</Text>
+            <View style={styles.modeRow}>
+              <Pressable
+                style={[
+                  styles.modeCard,
+                  mode === "local_lan" && styles.modeCardActiveLan,
+                ]}
+                onPress={() => {
+                  setMode("local_lan");
+                  setGeneratedCode(null);
+                }}
+              >
+                <Text style={styles.modeTitle}>Local LAN</Text>
+                <Text style={styles.modeSub}>Same Wi-Fi / Hotspot • 0 MB</Text>
+              </Pressable>
+              <Pressable
+                style={[
+                  styles.modeCard,
+                  mode === "long_distance" && styles.modeCardActiveDirect,
+                ]}
+                onPress={() => {
+                  setMode("long_distance");
+                  setGeneratedCode(null);
+                }}
+              >
+                <Text style={styles.modeTitle}>Direct Peer</Text>
+                <Text style={styles.modeSub}>Reachable URL • No Cloud DB</Text>
+              </Pressable>
+            </View>
+
+            {mode === "local_lan" ? (
+              <View style={styles.rowGap}>
+                <TextInput
+                  style={[styles.input, { flex: 2 }]}
+                  value={hostIp}
+                  onChangeText={setHostIp}
+                  placeholder="Host IP (192.168.43.1)"
+                  placeholderTextColor="#64748b"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <TextInput
+                  style={[styles.input, { flex: 1 }]}
+                  value={hostPort}
+                  onChangeText={setHostPort}
+                  placeholder="8787"
+                  placeholderTextColor="#64748b"
+                  keyboardType="number-pad"
+                />
+              </View>
+            ) : (
+              <View style={{ gap: 8 }}>
+                <TextInput
+                  style={styles.input}
+                  value={directUrlInput}
+                  onChangeText={setDirectUrlInput}
+                  placeholder="Direct URL (http://host:port/blob)"
+                  placeholderTextColor="#64748b"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <TextInput
+                  style={styles.input}
+                  value={directSecretInput}
+                  onChangeText={setDirectSecretInput}
+                  placeholder="Secret hex key (32–128 hex chars)"
+                  placeholderTextColor="#64748b"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+              </View>
+            )}
+
+            <Pressable style={styles.primaryBtn} onPress={handlePrepareSend}>
+              <Text style={styles.btnText}>
+                {mode === "local_lan" ? "Generate LAN Invite" : "Generate Direct Invite"}
+              </Text>
+            </Pressable>
+
+            {generatedCode ? (
+              <View style={styles.codeBox}>
+                <Text style={styles.codeLabel}>Share Invite with Receiver</Text>
+                <Text selectable style={styles.codeValue}>
+                  {generatedCode}
+                </Text>
+                <Pressable
+                  style={styles.smallBtn}
+                  onPress={() => handleCopyCode(generatedCode)}
+                >
+                  <Text style={styles.btnText}>Copy Invite</Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {tab === "receive" ? (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Receive Transfer</Text>
+            <Text style={styles.muted}>
+              Paste a local LAN session invite (local://ip:port/id#secret) or direct
+              endpoint invite (http(s)://url#secret).
+            </Text>
             <TextInput
               style={styles.input}
               value={codeInput}
               onChangeText={setCodeInput}
-              placeholder="local://ip:port/id#<secret> or http(s)://url#<secret>"
+              placeholder="local://192.168.43.1:8787/lan_..."
               placeholderTextColor="#64748b"
               autoCapitalize="none"
               autoCorrect={false}
             />
             <View style={styles.rowGap}>
               <Pressable style={styles.secondaryBtn} onPress={handlePasteFromClipboard}>
-                <Text style={styles.btnText}>Paste Clipboard</Text>
+                <Text style={styles.btnText}>Paste</Text>
               </Pressable>
               <Pressable style={styles.primaryBtn} onPress={handleStartReceive}>
-                <Text style={styles.btnText}>Connect & Receive</Text>
+                <Text style={styles.btnText}>Receive & Decrypt</Text>
               </Pressable>
             </View>
           </View>
-        )}
+        ) : null}
 
-        <View style={styles.card}>
-          <Text style={styles.cardTitle}>Persisted Transfers ({transfers.length})</Text>
-          {transfers.length === 0 ? (
-            <Text style={styles.muted}>No transfers recorded yet.</Text>
-          ) : (
-            transfers.map((item) => (
-              <View key={item.id} style={styles.txItem}>
-                <View style={styles.txHeader}>
-                  <Text style={styles.txCode}>
-                    [{item.direction.toUpperCase()} •{" "}
-                    {item.mode === "local_lan" ? "LAN" : "DIRECT"}] {item.lookupCode}
+        {tab === "queue" ? (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Transfer History ({transfers.length})</Text>
+            {transfers.length === 0 ? (
+              <Text style={styles.muted}>No transfers recorded yet.</Text>
+            ) : (
+              transfers.map((item) => (
+                <View key={item.id} style={styles.txItem}>
+                  <View style={styles.txHeader}>
+                    <Text style={styles.txCode}>
+                      {item.direction.toUpperCase()} •{" "}
+                      {item.mode === "local_lan" ? "LAN" : "DIRECT"} • {item.lookupCode}
+                    </Text>
+                    <Text style={styles.txStatus}>{item.status}</Text>
+                  </View>
+                  <Text style={styles.metaText}>
+                    Total: {formatBytes(item.totalBytes)} • Done:{" "}
+                    {formatBytes(item.downloadedBytes || item.uploadedBytes)}
                   </Text>
-                  <Text style={styles.txStatus}>{item.status}</Text>
+                  {item.lastError ? (
+                    <Text style={styles.errorText}>{item.lastError}</Text>
+                  ) : null}
+                  <Pressable onPress={() => handleRemoveTransfer(item.id)}>
+                    <Text style={styles.removeLink}>Delete record</Text>
+                  </Pressable>
                 </View>
-                <Text style={styles.metaText}>
-                  Size: {formatBytes(item.totalBytes)} • Uploaded:{" "}
-                  {formatBytes(item.uploadedBytes)}
-                </Text>
-                {item.lastError ? (
-                  <Text style={styles.errorText}>{item.lastError}</Text>
-                ) : null}
-                <Pressable onPress={() => handleRemoveTransfer(item.id)}>
-                  <Text style={styles.removeLink}>Remove record</Text>
-                </Pressable>
-              </View>
-            ))
-          )}
-        </View>
+              ))
+            )}
+          </View>
+        ) : null}
       </ScrollView>
+
+      {tab === "send" && sendStep === "select" && selectedItems.length > 0 ? (
+        <View style={styles.stickyBar}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.stickyTitle}>
+              {selectedItems.length} selected • {formatBytes(totalSelectedBytes)}
+            </Text>
+            <Text style={styles.metaText}>Cap: {formatBytes(MAX_TRANSFER_BYTES)}</Text>
+          </View>
+          <Pressable style={styles.stickyBtn} onPress={() => setSendStep("configure")}>
+            <Text style={styles.btnText}>Next: Mode →</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      <View style={styles.bottomNav}>
+        <Pressable
+          style={[styles.navItem, tab === "send" && styles.navItemActive]}
+          onPress={() => setTab("send")}
+        >
+          <Text style={[styles.navText, tab === "send" && styles.navTextActive]}>
+            Send{selectedItems.length > 0 ? ` (${selectedItems.length})` : ""}
+          </Text>
+        </Pressable>
+        <Pressable
+          style={[styles.navItem, tab === "receive" && styles.navItemActive]}
+          onPress={() => setTab("receive")}
+        >
+          <Text style={[styles.navText, tab === "receive" && styles.navTextActive]}>
+            Receive
+          </Text>
+        </Pressable>
+        <Pressable
+          style={[styles.navItem, tab === "queue" && styles.navItemActive]}
+          onPress={() => setTab("queue")}
+        >
+          <Text style={[styles.navText, tab === "queue" && styles.navTextActive]}>
+            Queue ({transfers.length})
+          </Text>
+        </Pressable>
+      </View>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: "#0b1120" },
-  container: { padding: 16, gap: 14 },
-  title: { fontSize: 24, fontWeight: "700", color: "#f8fafc" },
-  subtitle: { fontSize: 13, color: "#94a3b8" },
-  tabRow: { flexDirection: "row", gap: 8 },
-  tabButton: {
-    flex: 1,
-    paddingVertical: 10,
-    borderRadius: 8,
-    backgroundColor: "#1e293b",
+  safeArea: { flex: 1, backgroundColor: "#090d16" },
+  header: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 10,
+    flexDirection: "row",
+    justifyContent: "space-between",
     alignItems: "center",
+    borderBottomWidth: 1,
+    borderBottomColor: "#1e293b",
   },
-  tabActive: { backgroundColor: "#0284c7" },
-  tabText: { color: "#f8fafc", fontWeight: "600" },
-  modeRow: { flexDirection: "row", gap: 8 },
-  modeChip: {
-    flex: 1,
-    paddingVertical: 8,
+  title: { fontSize: 22, fontWeight: "800", color: "#f8fafc", letterSpacing: 0.4 },
+  subtitle: { fontSize: 12, color: "#94a3b8", marginTop: 2 },
+  badgePill: {
+    backgroundColor: "#064e3b",
+    borderColor: "#10b981",
+    borderWidth: 1,
     paddingHorizontal: 10,
-    borderRadius: 8,
-    backgroundColor: "#0b1120",
-    borderWidth: 1,
-    borderColor: "#334155",
-    alignItems: "center",
-  },
-  modeChipActive: {
-    borderColor: "#38bdf8",
-    backgroundColor: "#0c4a6e",
-  },
-  modeText: { color: "#e2e8f0", fontSize: 12, fontWeight: "600" },
-  catScroll: { gap: 8, paddingVertical: 2 },
-  catChip: {
-    paddingVertical: 6,
-    paddingHorizontal: 12,
+    paddingVertical: 5,
     borderRadius: 999,
-    backgroundColor: "#0b1120",
-    borderWidth: 1,
-    borderColor: "#334155",
   },
-  catChipActive: {
-    backgroundColor: "#0369a1",
-    borderColor: "#38bdf8",
-  },
-  catText: { color: "#f8fafc", fontSize: 12, fontWeight: "600" },
-  itemRow: {
+  badgeText: { color: "#6ee7b7", fontSize: 11, fontWeight: "700" },
+  busyBanner: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
-    padding: 10,
-    borderRadius: 8,
-    backgroundColor: "#0b1120",
-    borderWidth: 1,
-    borderColor: "#1e293b",
-  },
-  itemRowSelected: {
-    borderColor: "#38bdf8",
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
     backgroundColor: "#0c4a6e",
   },
-  checkBox: { color: "#38bdf8", fontWeight: "700", fontSize: 13 },
-  itemName: { color: "#f8fafc", fontSize: 13, fontWeight: "600" },
+  busyText: { color: "#e0f2fe", fontSize: 12, fontWeight: "600" },
+  body: { padding: 14, gap: 12, paddingBottom: 92 },
   card: {
     backgroundColor: "#111827",
-    borderRadius: 12,
+    borderRadius: 14,
     padding: 14,
     gap: 10,
     borderWidth: 1,
-    borderColor: "#1f2937",
+    borderColor: "#1e293b",
   },
-  cardTitle: { fontSize: 16, fontWeight: "700", color: "#e2e8f0" },
+  cardTitle: { fontSize: 16, fontWeight: "700", color: "#f1f5f9" },
+  fieldLabel: { fontSize: 12, fontWeight: "700", color: "#94a3b8", marginTop: 2 },
   rowBetween: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
   },
+  rowGap: { flexDirection: "row", gap: 8 },
   linkText: { color: "#38bdf8", fontSize: 13, fontWeight: "600" },
-  primaryBtn: {
+  miniBtn: {
+    backgroundColor: "#1e293b",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  miniBtnAccent: {
     backgroundColor: "#0284c7",
-    paddingVertical: 11,
-    paddingHorizontal: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
     borderRadius: 8,
-    alignItems: "center",
-    flex: 1,
   },
-  secondaryBtn: {
-    backgroundColor: "#334155",
-    paddingVertical: 11,
-    paddingHorizontal: 14,
-    borderRadius: 8,
-    alignItems: "center",
-    flex: 1,
-  },
-  smallBtn: {
-    backgroundColor: "#0369a1",
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    borderRadius: 6,
-    alignSelf: "flex-start",
-  },
-  btnText: { color: "#f8fafc", fontWeight: "600", fontSize: 14 },
+  miniBtnText: { color: "#f8fafc", fontSize: 12, fontWeight: "700" },
   input: {
-    backgroundColor: "#0b1120",
+    backgroundColor: "#090d16",
     color: "#f8fafc",
     borderWidth: 1,
     borderColor: "#334155",
-    borderRadius: 8,
+    borderRadius: 10,
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 14,
   },
-  rowGap: { flexDirection: "row", gap: 8 },
-  metaBox: { backgroundColor: "#0b1120", padding: 10, borderRadius: 8, gap: 4 },
-  metaText: { color: "#cbd5e1", fontSize: 12 },
-  codeBox: {
-    backgroundColor: "#0f172a",
-    borderColor: "#0284c7",
+  catScroll: { gap: 8, paddingVertical: 2 },
+  catChip: {
+    paddingVertical: 7,
+    paddingHorizontal: 14,
+    borderRadius: 999,
+    backgroundColor: "#090d16",
     borderWidth: 1,
-    borderRadius: 8,
+    borderColor: "#334155",
+  },
+  catChipActive: {
+    backgroundColor: "#0284c7",
+    borderColor: "#38bdf8",
+  },
+  catText: { color: "#f8fafc", fontSize: 12, fontWeight: "600" },
+  emptyBox: { paddingVertical: 14, gap: 10, alignItems: "center" },
+  itemRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    padding: 11,
+    borderRadius: 10,
+    backgroundColor: "#090d16",
+    borderWidth: 1,
+    borderColor: "#1e293b",
+  },
+  itemRowSelected: {
+    borderColor: "#0ea5e9",
+    backgroundColor: "#0c4a6e",
+  },
+  checkCircle: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 1.5,
+    borderColor: "#475569",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  checkCircleActive: {
+    backgroundColor: "#0ea5e9",
+    borderColor: "#38bdf8",
+  },
+  checkMark: { color: "#f8fafc", fontSize: 12, fontWeight: "800" },
+  itemName: { color: "#f8fafc", fontSize: 13, fontWeight: "600" },
+  basketSummary: {
+    backgroundColor: "#090d16",
+    borderRadius: 10,
     padding: 10,
+    gap: 4,
+    borderWidth: 1,
+    borderColor: "#1e293b",
+  },
+  modeRow: { flexDirection: "row", gap: 8 },
+  modeCard: {
+    flex: 1,
+    padding: 11,
+    borderRadius: 10,
+    backgroundColor: "#090d16",
+    borderWidth: 1,
+    borderColor: "#334155",
+    gap: 3,
+  },
+  modeCardActiveLan: {
+    borderColor: "#10b981",
+    backgroundColor: "#064e3b",
+  },
+  modeCardActiveDirect: {
+    borderColor: "#38bdf8",
+    backgroundColor: "#0c4a6e",
+  },
+  modeTitle: { color: "#f8fafc", fontSize: 13, fontWeight: "700" },
+  modeSub: { color: "#cbd5e1", fontSize: 11 },
+  primaryBtn: {
+    backgroundColor: "#0284c7",
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    alignItems: "center",
+    flex: 1,
+  },
+  secondaryBtn: {
+    backgroundColor: "#1e293b",
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    alignItems: "center",
+    flex: 1,
+  },
+  smallBtn: {
+    backgroundColor: "#0284c7",
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 8,
+    alignSelf: "flex-start",
+  },
+  btnText: { color: "#f8fafc", fontWeight: "700", fontSize: 14 },
+  metaText: { color: "#94a3b8", fontSize: 12 },
+  codeBox: {
+    backgroundColor: "#090d16",
+    borderColor: "#0ea5e9",
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 12,
     gap: 6,
   },
-  codeLabel: { color: "#94a3b8", fontSize: 12 },
+  codeLabel: { color: "#94a3b8", fontSize: 12, fontWeight: "600" },
   codeValue: { color: "#38bdf8", fontWeight: "700", fontSize: 13 },
-  busyBox: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 },
-  busyText: { color: "#38bdf8", fontSize: 13 },
-  muted: { color: "#64748b", fontSize: 13 },
+  muted: { color: "#64748b", fontSize: 12 },
   txItem: {
     borderTopWidth: 1,
-    borderTopColor: "#1f2937",
+    borderTopColor: "#1e293b",
     paddingTop: 10,
     gap: 4,
   },
   txHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  txCode: { color: "#f8fafc", fontWeight: "600", fontSize: 13 },
-  txStatus: { color: "#38bdf8", fontSize: 12, fontWeight: "600" },
+  txCode: { color: "#f8fafc", fontWeight: "600", fontSize: 12, flex: 1 },
+  txStatus: { color: "#38bdf8", fontSize: 12, fontWeight: "700" },
   errorText: { color: "#f87171", fontSize: 12 },
   removeLink: { color: "#94a3b8", fontSize: 12, marginTop: 2 },
+  stickyBar: {
+    position: "absolute",
+    left: 14,
+    right: 14,
+    bottom: 62,
+    backgroundColor: "#0f172a",
+    borderColor: "#0ea5e9",
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  stickyTitle: { color: "#f8fafc", fontSize: 13, fontWeight: "700" },
+  stickyBtn: {
+    backgroundColor: "#0284c7",
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 8,
+  },
+  bottomNav: {
+    flexDirection: "row",
+    borderTopWidth: 1,
+    borderTopColor: "#1e293b",
+    backgroundColor: "#090d16",
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    gap: 6,
+  },
+  navItem: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 10,
+    alignItems: "center",
+  },
+  navItemActive: {
+    backgroundColor: "#1e293b",
+  },
+  navText: { color: "#94a3b8", fontSize: 13, fontWeight: "600" },
+  navTextActive: { color: "#38bdf8", fontWeight: "700" },
 });
